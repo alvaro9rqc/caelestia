@@ -31,7 +31,7 @@ dest = "$XDG_CONFIG_HOME/hypr"
 [[components]]
 name = "personal"
 default = true
-packages = ["hyprmod"]
+packages = ["wdisplays"]
 post_install = [
     "sh $HOME/.local/bin/caelestia-link-personal"
 ]

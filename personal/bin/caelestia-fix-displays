@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Minimal Hyprland display automation helper (works alongside wdisplays).
+
+Rules:
+  - Home LG monitor (matched by EDID description): automatically disables eDP-1
+    on startup or hot-plug so everything moves cleanly onto the LG monitor, and
+    ensures eDP-1 DRM backlight powers off cleanly.
+  - Any other external monitor: keeps eDP-1 enabled (auto-right) and caps its
+    initial mode to <= 1920x1080 on first connection (free to raise later in
+    wdisplays).
+  - Unplugging the last active external monitor: re-enables eDP-1 automatically.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME_EXTERNAL_DESCRIPTIONS = {
+    "LG Electronics LG FHD 0x01010101",
+}
+MAX_NEW_WIDTH = 1920
+MAX_NEW_HEIGHT = 1080
+LOG_PATH = Path.home() / ".local/state/caelestia/fix-displays.log"
+MODE_RE = re.compile(r"^(\d+)x(\d+)@([\d.]+)Hz$")
+
+
+def log(msg: str) -> None:
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
+def run_hyprctl(*args: str) -> str:
+    res = subprocess.run(
+        ["hyprctl", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.stdout.strip()
+
+
+def get_monitors() -> list[dict]:
+    out = run_hyprctl("monitors", "all", "-j")
+    if not out:
+        return []
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return []
+
+
+def is_real_drm_enabled(mon: dict) -> bool:
+    name = mon.get("name", "")
+    if mon.get("disabled", False):
+        return False
+    if not name or name.startswith(("FALLBACK", "HEADLESS", "NOOP")):
+        return False
+    backend = (mon.get("hardwareDetails") or {}).get("backend", "drm")
+    return backend == "drm"
+
+
+def is_home_external(mon: dict) -> bool:
+    return mon.get("description", "") in HOME_EXTERNAL_DESCRIPTIONS
+
+
+def drm_is_stuck_on(output_name: str) -> bool:
+    for connector_dir in glob.glob(f"/sys/class/drm/card*-{output_name}"):
+        p = Path(connector_dir)
+        try:
+            if (p / "status").exists() and (p / "status").read_text().strip() != "connected":
+                continue
+            dpms = (p / "dpms").read_text().strip() if (p / "dpms").exists() else ""
+            enabled = (p / "enabled").read_text().strip() if (p / "enabled").exists() else ""
+        except OSError:
+            continue
+        if dpms == "On" or enabled == "enabled":
+            return True
+    return False
+
+
+def lua_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def set_monitor(
+    name: str,
+    *,
+    disabled: bool = False,
+    mode: str = "preferred",
+    position: str = "auto-right",
+    scale: str | float = 1,
+) -> None:
+    safe = lua_escape(name)
+    if disabled:
+        expr = f'hl.monitor({{ output = "{safe}", disabled = true }})'
+    else:
+        scale_val = f'"{scale}"' if isinstance(scale, str) else str(scale)
+        expr = (
+            f'hl.monitor({{ output = "{safe}", disabled = false, '
+            f'mode = "{lua_escape(mode)}", position = "{lua_escape(position)}", scale = {scale_val} }})'
+        )
+    res = run_hyprctl("eval", expr)
+    log(f"set_monitor({name}, disabled={disabled}, mode={mode}, pos={position}, scale={scale}) -> {res}")
+
+
+def best_capped_mode(available_modes: list[str]) -> str | None:
+    candidates: list[tuple[int, int, float, str]] = []
+    for raw in available_modes:
+        m = MODE_RE.match(raw.strip())
+        if not m:
+            continue
+        w, h, hz = int(m.group(1)), int(m.group(2)), float(m.group(3))
+        if w <= MAX_NEW_WIDTH and h <= MAX_NEW_HEIGHT:
+            candidates.append((w * h, w, hz, raw.strip()))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][3]
+
+
+def cap_monitor_if_needed(mon: dict) -> None:
+    name = mon.get("name", "")
+    w = int(mon.get("width") or 0)
+    h = int(mon.get("height") or 0)
+    if not name or (w <= MAX_NEW_WIDTH and h <= MAX_NEW_HEIGHT):
+        return
+
+    capped = best_capped_mode(mon.get("availableModes") or [])
+    if capped:
+        log(f"Capping new monitor {name} ({w}x{h}) -> {capped}")
+        set_monitor(name, disabled=False, mode=capped, position="auto-right", scale=1)
+
+
+def switch_to_home_external(ext_mon: dict, monitors: list[dict]) -> None:
+    ext_name = ext_mon.get("name", "")
+    internal = next((m.get("name") for m in monitors if m.get("name", "").startswith("eDP-")), None)
+    if not ext_name:
+        return
+
+    log(f"Home external detected ({ext_name}: {ext_mon.get('description')}); switching to external-only")
+    set_monitor(ext_name, disabled=False, mode="preferred", position="0x0", scale=1)
+    if not internal:
+        return
+
+    time.sleep(0.3)
+    set_monitor(internal, disabled=True)
+    time.sleep(0.4)
+    if drm_is_stuck_on(internal):
+        log(f"{internal} DRM still On after disable; retrying enable->disable once")
+        set_monitor(internal, disabled=False, mode="preferred", position="auto", scale=1)
+        time.sleep(0.8)
+        set_monitor(internal, disabled=True)
+        time.sleep(0.4)
+
+
+def ensure_internal_if_none_active(monitors: list[dict]) -> None:
+    if any(is_real_drm_enabled(m) for m in monitors):
+        return
+    disabled = [m["name"] for m in monitors if m.get("disabled") and m.get("name")]
+    if not disabled:
+        return
+    target = next((n for n in disabled if n.startswith("eDP-")), disabled[0])
+    log(f"No active monitors remain; re-enabling {target}")
+    set_monitor(target, disabled=False, mode="preferred", position="0x0", scale=1)
+
+
+def handle_startup() -> None:
+    time.sleep(0.8)
+    monitors = get_monitors()
+    if not monitors:
+        return
+
+    home_ext = next((m for m in monitors if is_home_external(m)), None)
+    if home_ext is not None:
+        switch_to_home_external(home_ext, monitors)
+        return
+
+    for mon in monitors:
+        name = mon.get("name", "")
+        if name and not name.startswith("eDP-") and is_real_drm_enabled(mon):
+            cap_monitor_if_needed(mon)
+
+    ensure_internal_if_none_active(monitors)
+
+
+def handle_added(added_name: str) -> None:
+    if not added_name or added_name.startswith(("eDP-", "FALLBACK", "HEADLESS", "NOOP")):
+        return
+
+    time.sleep(0.5)
+    monitors = get_monitors()
+    mon = next((m for m in monitors if m.get("name") == added_name), None)
+    if not mon:
+        return
+
+    if is_home_external(mon):
+        switch_to_home_external(mon, monitors)
+    else:
+        cap_monitor_if_needed(mon)
+
+
+def handle_removed() -> None:
+    time.sleep(0.4)
+    monitors = get_monitors()
+    ensure_internal_if_none_active(monitors)
+
+
+def main() -> int:
+    mode = sys.argv[1] if len(sys.argv) > 1 else "--startup"
+    arg = sys.argv[2] if len(sys.argv) > 2 else ""
+    log(f"invoked mode={mode} arg={arg}")
+
+    if mode == "--startup":
+        handle_startup()
+    elif mode == "--on-added":
+        handle_added(arg)
+    elif mode == "--on-removed":
+        handle_removed()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

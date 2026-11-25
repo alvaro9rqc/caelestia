@@ -23,4 +23,7 @@ fi
 if [ -f "$BIN_FORK_DIR/caelestia-lock-screen" ]; then
     ln -sfn "$BIN_FORK_DIR/caelestia-lock-screen" "$BIN_TARGET_DIR/caelestia-lock-screen"
 fi
+if [ -f "$BIN_FORK_DIR/caelestia-fix-displays" ]; then
+    ln -sfn "$BIN_FORK_DIR/caelestia-fix-displays" "$BIN_TARGET_DIR/caelestia-fix-displays"
+fi
 
