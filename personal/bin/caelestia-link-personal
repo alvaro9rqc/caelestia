@@ -26,4 +26,7 @@ fi
 if [ -f "$BIN_FORK_DIR/caelestia-fix-displays" ]; then
     ln -sfn "$BIN_FORK_DIR/caelestia-fix-displays" "$BIN_TARGET_DIR/caelestia-fix-displays"
 fi
+if [ -f "$BIN_FORK_DIR/caelestia-theme-reload" ]; then
+    ln -sfn "$BIN_FORK_DIR/caelestia-theme-reload" "$BIN_TARGET_DIR/caelestia-theme-reload"
+fi
 

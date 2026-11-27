@@ -53,6 +53,14 @@ end
 desktop.window_rule("notion", "special:todo")
 desktop.window_rule("whatsapp", "special:communication")
 
+-- Float wdisplays centered at a comfortable 70%x80% size.
+hl.window_rule({
+    match  = { class = "^wdisplays$" },
+    float  = true,
+    size   = "(monitor_w*0.7) (monitor_h*0.8)",
+    center = true,
+})
+
 local fix_displays_bin = (os.getenv("HOME") or "") .. "/.local/bin/caelestia-fix-displays"
 
 -- Open graphical Wayland display configurator (position, resolution, Hz, scale, enable/disable)
